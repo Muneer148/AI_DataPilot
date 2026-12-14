@@ -17,6 +17,7 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from app.diagnostics import diagnose_price_cost
+from app.session import create_session, get_session, store_prepared
 from src.agent import ask
 from src.data import DataLoader, AnalysisReadyDataset, prepare_dataset, preview_dataframe
 
@@ -27,11 +28,32 @@ MAX_COLUMNS = 50
 UPLOAD_LOADER = DataLoader(max_file_size_bytes=MAX_UPLOAD_BYTES)
 
 
+def _compute_input_fingerprint(data: bytes | str) -> str:
+    """Compute SHA-256 fingerprint of input data.
+
+    For string inputs: encodes as UTF-8 and hashes.
+    For byte inputs: uses raw bytes directly for consistent fingerprinting.
+
+    This ensures identical inputs produce identical fingerprints, enabling
+    consistent session reuse across preview and analysis passes, even for
+    binary files like XLSX which cannot be faithfully represented as text.
+
+    Identical content produces identical fingerprints.
+    Different content produces different fingerprints.
+    """
+    import hashlib
+    if isinstance(data, str):
+        return hashlib.sha256(data.encode('utf-8')).hexdigest()
+    else:
+        return hashlib.sha256(data).hexdigest()
+
+
 class AnalyzeRequest(BaseModel):
     csv_text: str = Field(min_length=1, max_length=MAX_CSV_CHARS)
     question: str = Field(min_length=1, max_length=1000)
     planner: str = Field(default="rules", pattern="^(rules|ollama)$")
     prepare: bool = False
+    session_token: str | None = Field(default=None, description="Optional session token for dataset reuse")
 
 
 class PreviewRequest(BaseModel):
@@ -87,8 +109,14 @@ def parse_csv_text(csv_text: str) -> pd.DataFrame:
     return frame
 
 
-async def _load_upload(file: UploadFile) -> tuple[pd.DataFrame, str, str, int]:
-    """Read a bounded upload into memory and parse it by its allowed extension."""
+async def _load_upload(file: UploadFile) -> tuple[pd.DataFrame, str, str, int, bytes]:
+    """Read a bounded upload into memory and parse it by its allowed extension.
+
+    Returns:
+        Tuple of (DataFrame, filename, format, size_bytes, raw_bytes)
+        raw_bytes are the original bytes for fingerprinting purposes (ensures consistent
+        fingerprint for binary files like XLSX).
+    """
     filename = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
     if not filename or not Path(filename).suffix:
         raise AppInputError("Choose a file with a supported extension: .csv, .xlsx, .xls or .json.")
@@ -103,7 +131,8 @@ async def _load_upload(file: UploadFile) -> tuple[pd.DataFrame, str, str, int]:
     except (TypeError, ValueError) as exc:
         raise AppInputError(str(exc)) from exc
     _enforce_frame_limits(frame)
-    return frame, filename, Path(filename).suffix.lower().lstrip("."), len(payload)
+    # Return raw bytes for consistent fingerprinting (especially for binary files)
+    return frame, filename, Path(filename).suffix.lower().lstrip("."), len(payload), payload
 
 
 def _sample_records(frame: pd.DataFrame, limit: int = 5) -> list[dict[str, Any]]:
@@ -121,6 +150,7 @@ def _preview_result(
     source_name: str,
     source_format: str,
     source_size_bytes: int | None,
+    session_token: str | None = None,
 ) -> dict[str, Any]:
     preview = preview_dataframe(
         frame,
@@ -128,7 +158,7 @@ def _preview_result(
         source_format=source_format,
         source_size_bytes=source_size_bytes,
     )
-    return {
+    response = {
         "status": "ready" if preview.ready else "needs_attention",
         "ready": preview.ready,
         "preview": preview.to_dict(),
@@ -145,6 +175,9 @@ def _preview_result(
             "The app does not save the dataset or send its rows to the planning model."
         ),
     }
+    if session_token:
+        response["session_token"] = session_token
+    return response
 
 
 def _analysis_response(
@@ -156,10 +189,39 @@ def _analysis_response(
     source_name: str,
     source_format: str,
     source_size_bytes: int | None,
+    session_token: str | None = None,
+    csv_text_bytes: bytes | None = None,
 ) -> dict[str, Any]:
     subject: pd.DataFrame | AnalysisReadyDataset = frame
     prepared: AnalysisReadyDataset | None = None
-    if prepare:
+
+    # Check for session token reuse first
+    # Use raw bytes for fingerprint if available (for consistent preview->analysis reuse)
+    if session_token:
+        input_fingerprint = _compute_input_fingerprint(csv_text_bytes) if csv_text_bytes else None
+        session_data = get_session(session_token, input_fingerprint)
+        if session_data and session_data.get('prepared_data'):
+            stored = session_data['prepared_data']
+            if 'dataframe' in stored:
+                # Reconstruct AnalysisReadyDataset from stored data
+                df = stored['dataframe']
+                metadata = session_data.get('preparation_metadata', {})
+                # We need to use the prepare pathway to construct a proper AnalysisReadyDataset
+                # But we can use the cached dataframe
+                from src.data import AnalysisReadyDataset
+                # Create a minimal wrapper to use the cached dataframe
+                import pandas as pd
+                cached_df = df
+                # Build a valid AnalysisReadyDataset structure
+                class CachedPrepared:
+                    dataframe = cached_df
+                    cleaned_dataframe = cached_df
+                    def to_dict(self):
+                        return metadata
+                prepared = CachedPrepared()
+                subject = prepared
+
+    if prepare and prepared is None:
         try:
             prepared = prepare_dataset(
                 frame,
@@ -167,6 +229,13 @@ def _analysis_response(
                 source_format=source_format,
                 source_size_bytes=source_size_bytes,
             )
+            # Store in session if we have a valid session token
+            if session_token and prepared:
+                store_prepared(
+                    session_token,
+                    {'dataframe': prepared.dataframe},
+                    prepared.to_dict(),
+                )
         except (TypeError, ValueError) as exc:
             return {
                 "status": "invalid_dataset",
@@ -208,6 +277,7 @@ def run_analysis(
     planner: str = "rules",
     *,
     prepare: bool = False,
+    session_token: str | None = None,
 ) -> dict[str, Any]:
     """Keep the existing CSV-text API usable while supporting approved preparation."""
     frame = parse_csv_text(csv_text)
@@ -219,6 +289,8 @@ def run_analysis(
         source_name="pasted.csv",
         source_format="csv",
         source_size_bytes=len(csv_text.encode("utf-8")),
+        session_token=session_token,
+        csv_text_bytes=csv_text.encode('utf-8'),
     )
 
 
@@ -238,11 +310,14 @@ def health() -> dict[str, str]:
 def preview(payload: PreviewRequest) -> dict[str, Any]:
     try:
         frame = parse_csv_text(payload.csv_text)
+        # Create session for this dataset - use raw text bytes for fingerprint
+        session_token, input_fingerprint = create_session(payload.csv_text.encode('utf-8'))
         return _preview_result(
             frame,
             source_name="pasted.csv",
             source_format="csv",
             source_size_bytes=len(payload.csv_text.encode("utf-8")),
+            session_token=session_token,
         )
     except AppInputError as exc:
         return {
@@ -256,12 +331,15 @@ def preview(payload: PreviewRequest) -> dict[str, Any]:
 @app.post("/api/preview-upload")
 async def preview_upload(file: UploadFile = File(...)) -> dict[str, Any]:
     try:
-        frame, filename, source_format, size_bytes = await _load_upload(file)
+        frame, filename, source_format, size_bytes, raw_bytes = await _load_upload(file)
+        # Create session using raw bytes for fingerprinting (ensures consistency for binary files)
+        session_token, input_fingerprint = create_session(raw_bytes)
         return _preview_result(
             frame,
             source_name=filename,
             source_format=source_format,
             source_size_bytes=size_bytes,
+            session_token=session_token,
         )
     except AppInputError as exc:
         return {
@@ -275,7 +353,13 @@ async def preview_upload(file: UploadFile = File(...)) -> dict[str, Any]:
 @app.post("/api/analyze")
 def analyze(payload: AnalyzeRequest) -> dict[str, Any]:
     try:
-        return run_analysis(payload.csv_text, payload.question, payload.planner, prepare=payload.prepare)
+        return run_analysis(
+            payload.csv_text,
+            payload.question,
+            payload.planner,
+            prepare=payload.prepare,
+            session_token=payload.session_token,
+        )
     except AppInputError as exc:
         return {"status": "invalid_dataset", "answer": "The dataset was not analyzed.", "clarification": str(exc)}
 
@@ -286,9 +370,10 @@ async def analyze_upload(
     question: str = Form(..., min_length=1, max_length=1000),
     planner: str = Form("rules", pattern="^(rules|ollama)$"),
     prepare: bool = Form(False),
+    session_token: str | None = Form(None),
 ) -> dict[str, Any]:
     try:
-        frame, filename, source_format, size_bytes = await _load_upload(file)
+        frame, filename, source_format, size_bytes, raw_bytes = await _load_upload(file)
         if not question.strip():
             return {"status": "needs_clarification", "answer": "Enter an analytical question first.", "clarification": "Question cannot be blank."}
         return _analysis_response(
@@ -299,6 +384,8 @@ async def analyze_upload(
             source_name=filename,
             source_format=source_format,
             source_size_bytes=size_bytes,
+            session_token=session_token,
+            csv_text_bytes=raw_bytes,
         )
     except AppInputError as exc:
         return {"status": "invalid_dataset", "answer": "The dataset was not analyzed.", "clarification": str(exc)}
@@ -323,7 +410,7 @@ def diagnose_pricing(payload: PriceDiagnosticRequest) -> dict[str, Any]:
 @app.post("/api/diagnose-pricing-upload")
 async def diagnose_pricing_upload(file: UploadFile = File(...)) -> dict[str, Any]:
     try:
-        frame, _, _, _ = await _load_upload(file)
+        frame, _, _, _, _ = await _load_upload(file)
         return diagnose_price_cost(frame)
     except AppInputError as exc:
         return {

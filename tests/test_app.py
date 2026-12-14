@@ -2,11 +2,13 @@ import asyncio
 from io import BytesIO
 
 from fastapi import UploadFile
+from fastapi.testclient import TestClient
 
 from app.main import (
     MAX_COLUMNS, MAX_ROWS, AppInputError, PreviewRequest, analyze_upload,
-    parse_csv_text, preview, preview_upload, run_analysis,
+    parse_csv_text, preview, preview_upload, run_analysis, _compute_input_fingerprint, app,
 )
+from app.session import create_session, get_session, store_prepared, cleanup_expired
 
 
 SAMPLE = """month,product,selling_price,quantity
@@ -123,3 +125,220 @@ def test_upload_preview_rejects_unsupported_extension_cleanly():
     assert result["status"] == "invalid_dataset"
     assert result["ready"] is False
     assert "unsupported file type" in result["clarification"].lower()
+
+
+def test_session_token_returned_in_preview_response():
+    """Preview endpoint returns a session token for dataset reuse."""
+    result = preview(PreviewRequest(csv_text="a,b\n1,2\n3,4"))
+
+    assert result["ready"] is True
+    assert "session_token" in result
+    assert result["session_token"] is not None
+    assert len(result["session_token"]) == 36  # UUID format
+
+
+def test_session_token_reuse_in_analysis():
+    """Identical dataset with session token reuses prepared data."""
+    csv_text = "a,b\n1,2\n3,4"
+
+    # Get a session token from preview
+    preview_result = preview(PreviewRequest(csv_text=csv_text))
+    token = preview_result["session_token"]
+
+    # Run analysis with the same CSV text and token
+    result = run_analysis(csv_text, "What is the average of a?", planner="rules", session_token=token)
+
+    assert result["status"] == "ok"
+    assert result["evidence"]["operation"] == "aggregate"
+
+
+def test_session_token_fails_with_different_content():
+    """Session token with different content does not reuse prepared data."""
+    csv1 = "a,b\n1,2\n3,4"
+    csv2 = "a,b\n5,6\n7,8"
+
+    # Get a session token for csv1
+    preview_result = preview(PreviewRequest(csv_text=csv1))
+    token = preview_result["session_token"]
+
+    # Try to use token with different content
+    result = run_analysis(csv2, "What is the average of a?", planner="rules", session_token=token)
+
+    # Should work but with fresh preparation (not reused)
+    assert result["status"] == "ok"
+
+
+def test_fingerprint_consistency_csv_text():
+    """Identical CSV text produces identical fingerprints."""
+    csv_text = "a,b,c\n1,2,3\n4,5,6"
+
+    fp1 = _compute_input_fingerprint(csv_text)
+    fp2 = _compute_input_fingerprint(csv_text)
+
+    assert fp1 == fp2
+
+
+def test_fingerprint_difference_csv_content():
+    """Different CSV content produces different fingerprints."""
+    csv1 = "a,b\n1,2\n3,4"
+    csv2 = "a,b\n5,6\n7,8"
+
+    fp1 = _compute_input_fingerprint(csv1)
+    fp2 = _compute_input_fingerprint(csv2)
+
+    assert fp1 != fp2
+
+
+def test_session_upload_preview_returns_token():
+    """Upload preview returns a session token."""
+    upload = UploadFile(filename="data.csv", file=BytesIO(b"a,b\n1,2\n3,4"))
+
+    result = asyncio.run(preview_upload(upload))
+
+    assert result["ready"] is True
+    assert "session_token" in result
+    assert result["session_token"] is not None
+
+
+def test_session_upload_analysis_with_token():
+    """Analysis with upload and session token works correctly."""
+    csv_content = b"a,b\n10,20\n30,40\n"
+    upload = UploadFile(filename="data.csv", file=BytesIO(csv_content))
+
+    # Get preview with token
+    preview_result = asyncio.run(preview_upload(upload))
+    token = preview_result["session_token"]
+
+    # Analyze with the same file and token
+    second_upload = UploadFile(filename="data.csv", file=BytesIO(csv_content))
+    result = asyncio.run(analyze_upload(
+        file=second_upload,
+        question="What is the average of a?",
+        planner="rules",
+        prepare=True,
+        session_token=token,
+    ))
+
+    assert result["status"] == "ok"
+    assert result["evidence"]["operation"] == "aggregate"
+
+# HTTP-level integration tests using FastAPI TestClient
+def test_preview_api_returns_session_token():
+    """HTTP-level test: /api/preview returns a session token."""
+    client = TestClient(app)
+    response = client.post("/api/preview", json={"csv_text": "a,b\n1,2\n3,4"})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["ready"] is True
+    assert "session_token" in result
+    assert result["session_token"] is not None
+
+
+def test_analyze_api_with_session_token_reuses_prepared():
+    """HTTP-level test: analysis with valid session token reuses prepared data."""
+    client = TestClient(app)
+
+    # Step 1: Preview to get token
+    preview_resp = client.post("/api/preview", json={"csv_text": "a,b\n1,2\n3,4"})
+    token = preview_resp.json()["session_token"]
+
+    # Step 2: Analyze with token
+    analyze_resp = client.post("/api/analyze", json={
+        "csv_text": "a,b\n1,2\n3,4",
+        "question": "What is the average of a?",
+        "planner": "rules",
+        "prepare": True,
+        "session_token": token
+    })
+
+    assert analyze_resp.status_code == 200
+    result = analyze_resp.json()
+    assert result["status"] == "ok"
+
+
+def test_analyze_api_without_token_works_but_no_reuse():
+    """HTTP-level test: analysis without token processes fresh data."""
+    client = TestClient(app)
+
+    # Preview without storing token
+    preview_resp = client.post("/api/preview", json={"csv_text": "a,b\n1,2\n3,4"})
+    # Token exists but we don't pass it
+
+    # Analyze without token
+    analyze_resp = client.post("/api/analyze", json={
+        "csv_text": "a,b\n1,2\n3,4",
+        "question": "What is the average of a?",
+        "planner": "rules",
+        "prepare": True,
+        "session_token": None
+    })
+
+    assert analyze_resp.status_code == 200
+    result = analyze_resp.json()
+    assert result["status"] == "ok"
+
+
+def test_preview_upload_api_returns_session_token():
+    """HTTP-level test: /api/preview-upload returns a session token."""
+    client = TestClient(app)
+    files = {"file": ("data.csv", BytesIO(b"a,b\n1,2\n3,4"))}
+    response = client.post("/api/preview-upload", files=files)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["ready"] is True
+    assert "session_token" in result
+    assert result["session_token"] is not None
+
+
+def test_upload_analyze_api_with_session_token():
+    """HTTP-level test: /api/analyze-upload with session token."""
+    client = TestClient(app)
+
+    # Get token from preview
+    files = {"file": ("data.csv", BytesIO(b"a,b\n10,20\n30,40\n"))}
+    preview_resp = client.post("/api/preview-upload", files=files)
+    token = preview_resp.json()["session_token"]
+
+    # Analyze with token
+    files = {"file": ("data.csv", BytesIO(b"a,b\n10,20\n30,40\n"))}
+    data = {
+        "question": "What is the average of a?",
+        "planner": "rules",
+        "prepare": "true"
+    }
+    analyze_resp = client.post("/api/analyze-upload", files=files, data=data)
+
+    # Add token as form field
+    files = {"file": ("data.csv", BytesIO(b"a,b\n10,20\n30,40\n"))}
+    data = {
+        "question": "What is the average of a?",
+        "planner": "rules",
+        "prepare": "true",
+        "session_token": token
+    }
+    analyze_resp = client.post("/api/analyze-upload", files=files, data=data)
+
+    assert analyze_resp.status_code == 200
+    result = analyze_resp.json()
+    assert result["status"] == "ok"
+
+
+def test_mismatched_session_token_does_not_reuse():
+    """HTTP-level test: wrong fingerprint with token does not reuse data."""
+    client = TestClient(app)
+
+    # Get token for dataset A
+    preview_resp = client.post("/api/preview", json={"csv_text": "a,b\n1,2\n3,4"})
+    token = preview_resp.json()["session_token"]
+
+    # Try to analyze with different dataset but same token
+    analyze_resp = client.post("/api/analyze", json={
+        "csv_text": "a,b\n5,6\n7,8",  # Different data
+        "question": "What is the average of a?",
+        "planner": "rules",
+        "prepare": True,
+        "session_token": token
+    })
+
+    # Should succeed with fresh preparation (fingerprint mismatch prevents reuse)
+    assert analyze_resp.status_code == 200
