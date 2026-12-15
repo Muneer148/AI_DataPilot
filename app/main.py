@@ -12,12 +12,12 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from app.diagnostics import diagnose_price_cost
-from app.session import create_session, get_session, store_prepared
+from app.session import approve_session, create_session, get_session, store_prepared
 from src.agent import ask
 from src.data import DataLoader, AnalysisReadyDataset, prepare_dataset, preview_dataframe
 
@@ -58,6 +58,11 @@ class AnalyzeRequest(BaseModel):
 
 class PreviewRequest(BaseModel):
     csv_text: str = Field(min_length=1, max_length=MAX_CSV_CHARS)
+
+
+class ApproveRequest(BaseModel):
+    csv_text: str = Field(min_length=1, max_length=MAX_CSV_CHARS)
+    session_token: str = Field(min_length=36, max_length=36)
 
 
 class PriceDiagnosticRequest(BaseModel):
@@ -175,7 +180,8 @@ def _preview_result(
             "The app does not save the dataset or send its rows to the planning model."
         ),
     }
-    if session_token:
+    # Do not expose an approvable session unless the server preview is ready.
+    if session_token and preview.ready:
         response["session_token"] = session_token
     return response
 
@@ -195,10 +201,14 @@ def _analysis_response(
     subject: pd.DataFrame | AnalysisReadyDataset = frame
     prepared: AnalysisReadyDataset | None = None
 
-    # Check for session token reuse first
-    # Use raw bytes for fingerprint if available (for consistent preview->analysis reuse)
+    # Prepared analysis requires server-side approval for this exact previewed input.
+    input_fingerprint = _compute_input_fingerprint(csv_text_bytes) if csv_text_bytes is not None else None
+    session_data = get_session(session_token, input_fingerprint) if session_token and input_fingerprint else None
+    if prepare and (not session_data or not session_data.get("approved")):
+        raise AppInputError("Preview this exact dataset and approve preparation before running analysis.")
+
+    # Reuse prepared data only when the token and raw input fingerprint match.
     if session_token:
-        input_fingerprint = _compute_input_fingerprint(csv_text_bytes) if csv_text_bytes else None
         session_data = get_session(session_token, input_fingerprint)
         if session_data and session_data.get('prepared_data'):
             stored = session_data['prepared_data']
@@ -363,6 +373,30 @@ async def preview_upload(file: UploadFile = File(...)) -> dict[str, Any]:
             "answer": "The dataset could not be previewed.",
             "clarification": str(exc),
         }
+
+
+@app.post("/api/approve")
+def approve(payload: ApproveRequest) -> dict[str, Any]:
+    """Approve the exact CSV content that was previously previewed."""
+    try:
+        parse_csv_text(payload.csv_text)
+    except AppInputError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not approve_session(payload.session_token, payload.csv_text.encode("utf-8")):
+        raise HTTPException(status_code=409, detail="Preview session is missing, expired, or belongs to different dataset content. Preview again.")
+    return {"status": "approved", "approved": True}
+
+
+@app.post("/api/approve-upload")
+async def approve_upload(file: UploadFile = File(...), session_token: str = Form(...)) -> dict[str, Any]:
+    """Approve the exact uploaded file bytes that were previously previewed."""
+    try:
+        _, _, _, _, raw_bytes = await _load_upload(file)
+    except AppInputError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not approve_session(session_token, raw_bytes):
+        raise HTTPException(status_code=409, detail="Preview session is missing, expired, or belongs to different file content. Preview again.")
+    return {"status": "approved", "approved": True}
 
 
 @app.post("/api/analyze")

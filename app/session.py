@@ -32,6 +32,7 @@ class Session:
     input_fingerprint: str
     prepared_data: dict[str, Any] | None = None
     preparation_metadata: dict[str, Any] | None = None
+    approved: bool = False
     created_at: float = field(default_factory=time.time)
     last_accessed_at: float = field(default_factory=time.time)
 
@@ -157,6 +158,22 @@ class SessionStore:
             session.last_accessed_at = now
             return True
     
+    def approve(self, token: str, expected_fingerprint: str) -> bool:
+        """Approve a preview session only for the exact dataset fingerprint."""
+        with self._lock:
+            session = self._sessions.get(token)
+            if session is None:
+                return False
+            now = time.time()
+            if now - session.last_accessed_at > SESSION_TTL_SECONDS:
+                del self._sessions[token]
+                return False
+            if session.input_fingerprint != expected_fingerprint:
+                return False
+            session.approved = True
+            session.last_accessed_at = now
+            return True
+
     def delete(self, token: str) -> bool:
         """Delete a session.
         
@@ -250,7 +267,14 @@ def get_session(token: str, input_fingerprint: Optional[str] = None) -> Optional
         'prepared_data': session.prepared_data,
         'preparation_metadata': session.preparation_metadata,
         'input_fingerprint': session.input_fingerprint,
+        'approved': session.approved,
     }
+
+
+def approve_session(token: str, input_data: bytes | str) -> bool:
+    """Approve a session only if the supplied content matches its preview."""
+    fingerprint = _get_store()._compute_fingerprint(input_data)
+    return _get_store().approve(token, fingerprint)
 
 
 def store_prepared(token: str, prepared_data: dict[str, Any], 
