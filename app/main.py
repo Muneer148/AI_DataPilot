@@ -180,7 +180,8 @@ def _preview_result(
             "The app does not save the dataset or send its rows to the planning model."
         ),
     }
-    if session_token:
+    # Do not expose an approvable session unless the server preview is ready.
+    if session_token and preview.ready:
         response["session_token"] = session_token
     return response
 
