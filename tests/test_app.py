@@ -8,7 +8,7 @@ from app.main import (
     MAX_COLUMNS, MAX_ROWS, AppInputError, PreviewRequest, analyze_upload,
     parse_csv_text, preview, preview_upload, run_analysis, _compute_input_fingerprint, app,
 )
-from app.session import create_session, get_session, store_prepared, cleanup_expired
+from app.session import approve_session, create_session, get_session, store_prepared, cleanup_expired
 
 
 SAMPLE = """month,product,selling_price,quantity
@@ -80,7 +80,10 @@ def test_server_preview_returns_cleaning_report_without_profile_examples():
 def test_analysis_can_use_explicitly_approved_prepared_dataset():
     text = " sales , region \n10, East \n20, West\n"
 
-    result = run_analysis(text, "What is the average sales?", prepare=True)
+    preview_result = preview(PreviewRequest(csv_text=text))
+    token = preview_result["session_token"]
+    assert approve_session(token, text.encode("utf-8"))
+    result = run_analysis(text, "What is the average sales?", prepare=True, session_token=token)
 
     assert result["status"] == "ok"
     assert result["evidence"]["records"][0]["sales__mean"] == 15
@@ -101,7 +104,11 @@ def test_upload_preview_reads_csv_bytes_without_temporary_file():
 
 
 def test_upload_analyze_uses_same_preparation_contract():
-    upload = UploadFile(filename="sales.csv", file=BytesIO(b" sales ,region\n10,East\n20,West\n"))
+    payload = b" sales ,region\n10,East\n20,West\n"
+    preview_result = asyncio.run(preview_upload(UploadFile(filename="sales.csv", file=BytesIO(payload))))
+    token = preview_result["session_token"]
+    assert approve_session(token, payload)
+    upload = UploadFile(filename="sales.csv", file=BytesIO(payload))
 
     result = asyncio.run(
         analyze_upload(
@@ -109,6 +116,7 @@ def test_upload_analyze_uses_same_preparation_contract():
             question="What is the average sales?",
             planner="rules",
             prepare=True,
+            session_token=token,
         )
     )
 
@@ -209,7 +217,8 @@ def test_session_upload_analysis_with_token():
     preview_result = asyncio.run(preview_upload(upload))
     token = preview_result["session_token"]
 
-    # Analyze with the same file and token
+    # Approve the exact file bytes, then analyze with the same token.
+    assert approve_session(token, csv_content)
     second_upload = UploadFile(filename="data.csv", file=BytesIO(csv_content))
     result = asyncio.run(analyze_upload(
         file=second_upload,
@@ -235,47 +244,24 @@ def test_preview_api_returns_session_token():
 
 
 def test_analyze_api_with_session_token_reuses_prepared():
-    """HTTP-level test: analysis with valid session token reuses prepared data."""
     client = TestClient(app)
-
-    # Step 1: Preview to get token
-    preview_resp = client.post("/api/preview", json={"csv_text": "a,b\n1,2\n3,4"})
+    csv_text = "a,b\\n1,2\\n3,4"
+    preview_resp = client.post("/api/preview", json={"csv_text": csv_text})
     token = preview_resp.json()["session_token"]
-
-    # Step 2: Analyze with token
-    analyze_resp = client.post("/api/analyze", json={
-        "csv_text": "a,b\n1,2\n3,4",
-        "question": "What is the average of a?",
-        "planner": "rules",
-        "prepare": True,
-        "session_token": token
-    })
-
+    approval = client.post("/api/approve", json={"csv_text": csv_text, "session_token": token})
+    assert approval.status_code == 200 and approval.json()["approved"] is True
+    analyze_resp = client.post("/api/analyze", json={"csv_text": csv_text, "question": "What is the average of a?", "planner": "rules", "prepare": True, "session_token": token})
     assert analyze_resp.status_code == 200
-    result = analyze_resp.json()
-    assert result["status"] == "ok"
+    assert analyze_resp.json()["status"] == "ok"
 
 
-def test_analyze_api_without_token_works_but_no_reuse():
-    """HTTP-level test: analysis without token processes fresh data."""
+def test_prepared_analysis_api_rejects_missing_approval_token():
     client = TestClient(app)
-
-    # Preview without storing token
-    preview_resp = client.post("/api/preview", json={"csv_text": "a,b\n1,2\n3,4"})
-    # Token exists but we don't pass it
-
-    # Analyze without token
-    analyze_resp = client.post("/api/analyze", json={
-        "csv_text": "a,b\n1,2\n3,4",
-        "question": "What is the average of a?",
-        "planner": "rules",
-        "prepare": True,
-        "session_token": None
-    })
-
-    assert analyze_resp.status_code == 200
-    result = analyze_resp.json()
-    assert result["status"] == "ok"
+    csv_text = "a,b\\n1,2\\n3,4"
+    response = client.post("/api/analyze", json={"csv_text": csv_text, "question": "What is the average of a?", "planner": "rules", "prepare": True})
+    assert response.status_code == 200
+    assert response.json()["status"] == "invalid_dataset"
+    assert "approve preparation" in response.json()["clarification"].lower()
 
 
 def test_preview_upload_api_returns_session_token():
@@ -291,36 +277,15 @@ def test_preview_upload_api_returns_session_token():
 
 
 def test_upload_analyze_api_with_session_token():
-    """HTTP-level test: /api/analyze-upload with session token."""
     client = TestClient(app)
-
-    # Get token from preview
-    files = {"file": ("data.csv", BytesIO(b"a,b\n10,20\n30,40\n"))}
-    preview_resp = client.post("/api/preview-upload", files=files)
+    payload = b"a,b\\n10,20\\n30,40\\n"
+    preview_resp = client.post("/api/preview-upload", files={"file": ("data.csv", BytesIO(payload))})
     token = preview_resp.json()["session_token"]
-
-    # Analyze with token
-    files = {"file": ("data.csv", BytesIO(b"a,b\n10,20\n30,40\n"))}
-    data = {
-        "question": "What is the average of a?",
-        "planner": "rules",
-        "prepare": "true"
-    }
-    analyze_resp = client.post("/api/analyze-upload", files=files, data=data)
-
-    # Add token as form field
-    files = {"file": ("data.csv", BytesIO(b"a,b\n10,20\n30,40\n"))}
-    data = {
-        "question": "What is the average of a?",
-        "planner": "rules",
-        "prepare": "true",
-        "session_token": token
-    }
-    analyze_resp = client.post("/api/analyze-upload", files=files, data=data)
-
-    assert analyze_resp.status_code == 200
-    result = analyze_resp.json()
-    assert result["status"] == "ok"
+    approval = client.post("/api/approve-upload", files={"file": ("data.csv", BytesIO(payload))}, data={"session_token": token})
+    assert approval.status_code == 200 and approval.json()["approved"] is True
+    response = client.post("/api/analyze-upload", files={"file": ("data.csv", BytesIO(payload))}, data={"question": "What is the average of a?", "planner": "rules", "prepare": "true", "session_token": token})
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
 
 
 def test_mismatched_session_token_does_not_reuse():
@@ -340,5 +305,25 @@ def test_mismatched_session_token_does_not_reuse():
         "session_token": token
     })
 
-    # Should succeed with fresh preparation (fingerprint mismatch prevents reuse)
+    # A mismatched preview token cannot authorize prepared analysis.
     assert analyze_resp.status_code == 200
+    assert analyze_resp.json()["status"] == "invalid_dataset"
+
+
+def test_approval_rejects_a_different_dataset_fingerprint():
+    client = TestClient(app)
+    preview_resp = client.post("/api/preview", json={"csv_text": "a,b\\n1,2\\n3,4"})
+    token = preview_resp.json()["session_token"]
+    response = client.post("/api/approve", json={"csv_text": "a,b\\n9,9\\n8,8", "session_token": token})
+    assert response.status_code == 409
+    assert "different dataset" in response.json()["detail"].lower()
+
+
+def test_prepared_analysis_rejects_unapproved_preview_token():
+    client = TestClient(app)
+    csv_text = "a,b\\n1,2\\n3,4"
+    preview_resp = client.post("/api/preview", json={"csv_text": csv_text})
+    token = preview_resp.json()["session_token"]
+    response = client.post("/api/analyze", json={"csv_text": csv_text, "question": "What is the average of a?", "prepare": True, "session_token": token})
+    assert response.status_code == 200
+    assert response.json()["status"] == "invalid_dataset"

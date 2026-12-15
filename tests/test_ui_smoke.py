@@ -18,6 +18,8 @@ def test_home_page_serves_the_analyst_workspace_and_real_api_routes():
         'id="validate-prepare"',
         'id="approve-preparation"',
         "request('/api/preview'",
+        "request('/api/approve'",
+        "requestUpload('/api/approve-upload'",
         "requestUpload('/api/preview-upload'",
         "requestUpload('/api/analyze-upload'",
         "request('/api/analyze'",
@@ -38,6 +40,8 @@ def test_dataset_values_are_rendered_as_text_not_html():
 def test_home_page_requires_preview_and_approval_before_analysis():
     html = index()
     assert "if(!previewApproval||!lastPreparation||lastPreparation.ready!==true)" in html
+    assert "Preparation approved for this exact dataset." in html
+    assert "sourceUpload!==currentUpload||sourceText!==el('dataset').value" in html
     assert "prepare:true" in html
     assert "invalidateApproval();parseAndCount();" in html
     assert "function loadSampleData()" in html
