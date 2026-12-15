@@ -11,6 +11,8 @@ def test_home_page_serves_the_analyst_workspace_and_real_api_routes():
         'id="diagnostics"',
         "function parseCSV(text)",
         "if(text[i+1]==='\\\"')",
+        "Unexpected character after closing quote",
+        "if(text[i+1]==='\\\"')",
         "Quote inside an unquoted field",
         "function errorMessage(data,status)",
         'id="validate-prepare"',
