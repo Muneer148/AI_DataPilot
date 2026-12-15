@@ -216,6 +216,9 @@ def _analysis_response(
                 class CachedPrepared:
                     dataframe = cached_df
                     cleaned_dataframe = cached_df
+                    provenance = metadata.get("provenance")
+                    validation = None
+                    source_validation = None
                     def to_dict(self):
                         return metadata
                 prepared = CachedPrepared()
@@ -251,11 +254,23 @@ def _analysis_response(
 
     response = ask(subject, question, planner=planner)
     analyzed_frame = prepared.dataframe if prepared is not None else frame
+    chart = None
+    if response.status == "ok" and response.evidence and response.plan:
+        try:
+            from src.visualization import build_chart_spec
+            groups = response.plan.get("group_by") or []
+            metric = response.plan.get("metric_column")
+            aggregation = response.plan.get("aggregation")
+            if groups and metric and aggregation and aggregation != "count_rows":
+                chart = build_chart_spec(response.evidence, chart_type="bar", x=groups[0], y=f"{metric}__{aggregation}", max_points=100)
+        except (ValueError, TypeError, KeyError):
+            chart = None
     return {
         "status": response.status,
         "answer": response.answer,
         "plan": response.plan,
         "evidence": response.evidence,
+        "chart": chart,
         "clarification": response.clarification,
         "warnings": response.warnings or [],
         "dataset": {

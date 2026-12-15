@@ -177,7 +177,7 @@ textarea{min-height:80px}
     </div>
     <div class="textarea-wrapper">
       <label for="csv">CSV content or paste data</label>
-      <textarea id="csv" spellcheck="false" placeholder="month,product,sales_units
+      <textarea id="dataset" spellcheck="false" placeholder="month,product,sales_units
 2026-01,Rice,100
 2026-02,Rice,120"></textarea>
     </div>
@@ -199,7 +199,7 @@ textarea{min-height:80px}
 
   <section class="section">
     <h2>Data Quality & Preview</h2>
-    <button class="btn btn-secondary" id="validate-btn" onclick="previewDataset()">Validate & Preview</button>
+    <button class="btn btn-secondary" id="validate-prepare" onclick="previewDataset()">Validate & Preview</button>
     <button class="btn btn-primary" id="sample-btn" onclick="loadSampleData()">Load Sample Data</button>
     <div class="quality-report" id="quality-report" style="display:none">
       <div class="quality-header">Source Validation</div>
@@ -207,6 +207,8 @@ textarea{min-height:80px}
       <div class="quality-header" style="margin-top:12px">Proposed Cleaning</div>
       <div id="proposed-cleaning"></div>
     </div>
+    <button class="btn btn-primary" id="approve-preparation" onclick="approvePreparation()" disabled>Approve Preparation</button>
+    <p id="approval-status">Preview the dataset before approving preparation.</p>
   </section>
 
   <section class="section">
@@ -215,11 +217,13 @@ textarea{min-height:80px}
       <label for="question">What would you like to know about your data?</label>
       <textarea id="question" placeholder="What is the average sales by region?"></textarea>
     </div>
-    <button class="btn btn-primary" id="analyze-btn" onclick="analyzeDataset()" style="margin-top:12px">Run Analysis</button>
+    <button class="btn btn-primary" id="analyze-btn" onclick="analyzeDataset()" disabled style="margin-top:12px">Run Analysis</button>
     <div class="result-panel" id="result-panel" style="display:none">
       <div class="result-header">Answer</div>
       <p class="result-content" id="answer-content"></p>
     </div>
+    <div class="result-panel" id="evidence" style="display:none"><div class="result-header">Evidence</div><pre id="evidence-content" class="result-content"></pre></div>
+    <div class="result-panel" id="diagnostics" style="display:none"><div class="result-header">Pricing diagnostics</div><pre id="diagnostics-content" class="result-content"></pre><button class="btn btn-secondary" onclick="diagnoseDataset()">Run Pricing Diagnostics</button></div>
     <div class="chart-area" id="chart-area" style="display:none">
       <div class="chart-title" id="chart-title"></div>
       <div id="chart-container"></div>
@@ -229,253 +233,28 @@ textarea{min-height:80px}
 
 <script>
 'use strict';
-
-// Sample CSV data
-const SAMPLE_DATA = `month,product,selling_price_per_kg,quantity_sold_kg,region
-2026-01,Rice,48,120,East
-2026-02,Rice,52,135,West
-2026-03,Rice,55,150,East
-2026-04,Rice,53,145,West
-2026-05,Rice,56,170,North
-2026-06,Rice,58,180,South
-2026-01,Premium Rice,68,70,East
-2026-02,Premium Rice,69,75,West
-2026-03,Premium Rice,72,80,East
-2026-04,Premium Rice,74,82,West`;
-
-let lastPreparation = null;
-let currentSessionToken = null;
-
-// Parse CSV text
-function parseCSV(text) {
-  const rows = [];
-  let row = [], cell = '', quoted = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (ch === '"') {
-      if (quoted && text[i+1] === '"') { cell += '"'; i++; }
-      else if (quoted) quoted = false;
-      else if (cell.length === 0) quoted = true;
-      else cell += '"';
-    } else if (ch === ',' && !quoted) {
-      row.push(cell); cell = '';
-    } else if ((ch === '\n' || ch === '\r') && !quoted) {
-      if (ch === '\r' && text[i+1] === '\n') i++;
-      row.push(cell);
-      if (row.some(v => v.trim() !== '')) rows.push(row);
-      row = []; cell = '';
-    } else cell += ch;
-  }
-  if (cell.length || row.length) {
-    row.push(cell);
-    if (row.some(v => v.trim() !== '')) rows.push(row);
-  }
-  return { rows, error: null };
-}
-
-// Load sample data into the textarea
-function loadSampleData() {
-  document.getElementById('csv').value = SAMPLE_DATA;
-  parseAndCount();
-}
-
-// Parse and count rows/columns
-function parseAndCount() {
-  const text = document.getElementById('csv').value;
-  if (!text.trim()) {
-    document.getElementById('row-count').textContent = '0';
-    document.getElementById('column-count').textContent = '0';
-    document.getElementById('dataset-state').textContent = 'Empty';
-    return;
-  }
-  const parsed = parseCSV(text);
-  if (parsed.error) {
-    document.getElementById('row-count').textContent = '—';
-    document.getElementById('column-count').textContent = '—';
-    document.getElementById('dataset-state').textContent = parsed.error;
-    return;
-  }
-  document.getElementById('row-count').textContent = Math.max(0, parsed.rows.length - 1).toLocaleString();
-  document.getElementById('column-count').textContent = parsed.rows[0]?.length || '—';
-  document.getElementById('dataset-state').textContent = parsed.rows.length > 1 ? 'Loaded' : 'Header only';
-}
-
-// API request helper - JSON
-async function request(url, body) {
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body)
-  });
-  return response.json();
-}
-
-// API request helper - multipart
-async function requestUpload(url, formData) {
-  const response = await fetch(url, { method: 'POST', body: formData });
-  return response.json();
-}
-
-// Preview dataset
-async function previewDataset() {
-  const btn = document.getElementById('validate-btn');
-  const report = document.getElementById('quality-report');
-
-  btn.disabled = true;
-  btn.textContent = 'Validating...';
-  report.style.display = 'none';
-
-  try {
-    const text = document.getElementById('csv').value;
-    if (!text.trim()) {
-      throw new Error('Please paste or upload a CSV dataset first.');
-    }
-
-    const response = await request('/api/preview', { csv_text: text });
-
-    if (response.session_token) {
-      currentSessionToken = response.session_token;
-    }
-
-    if (response.ready || response.status === 'ready') {
-      const preview = response.preview || {};
-
-      // Source validation
-      const sourceVal = preview.source_validation || preview.validation || {};
-      const sourceHtml = `
-        <div class="quality-item"><span class="quality-label">Status:</span> ${preview.source?.valid !== false ? 'Valid' : 'Issues Found'}</div>
-        <div class="quality-item"><span class="quality-label">Rows:</span> ${preview.source?.rows || '—'}</div>
-        <div class="quality-item"><span class="quality-label">Columns:</span> ${preview.source?.columns?.join(', ') || '—'}</div>
-        ${sourceVal.errors?.map(e => `<div class="quality-item"><span class="quality-label">Error:</span> ${e.message || e}</div>`).join('') || ''}
-        ${sourceVal.warnings?.map(w => `<div class="quality-item" style="border-left-color: var(--warn)"><span class="quality-label">Warning:</span> ${w.message || w}</div>`).join('') || ''}
-      `;
-      document.getElementById('source-validation').innerHTML = sourceHtml;
-
-      // Proposed cleaning
-      const clean = preview.cleaned_dataframe || {};
-      const cleaningHtml = `
-        <div class="quality-item"><span class="quality-label">Cleaned rows:</span> ${preview.output?.rows || clean.rows || '—'}</div>
-        <div class="quality-item"><span class="quality-label">Cleaned columns:</span> ${(clean.columns || []).length}</div>
-      `;
-      document.getElementById('proposed-cleaning').innerHTML = cleaningHtml;
-
-      report.style.display = 'block';
-    } else {
-      document.getElementById('source-validation').innerHTML = '<div class="quality-item">Dataset requires attention before analysis</div>';
-      report.style.display = 'block';
-    }
-  } catch (e) {
-    document.getElementById('source-validation').innerHTML = `<div class="quality-item" style="border-left-color: var(--danger)"><span class="quality-label">Error:</span> ${e.message}</div>`;
-    report.style.display = 'block';
-  } finally {
-    btn.disabled = false;
-    btn.textContent = 'Validate & Preview';
-  }
-}
-
-// Analyze dataset
-async function analyzeDataset() {
-  const btn = document.getElementById('analyze-btn');
-  const resultPanel = document.getElementById('result-panel');
-  const questionEl = document.getElementById('question');
-  const chartArea = document.getElementById('chart-area');
-
-  btn.disabled = true;
-  btn.textContent = 'Analyzing...';
-  resultPanel.style.display = 'none';
-  chartArea.style.display = 'none';
-
-  try {
-    const text = document.getElementById('csv').value;
-    const question = questionEl.value;
-
-    if (!text.trim()) {
-      throw new Error('Please paste or upload a CSV dataset first.');
-    }
-    if (!question.trim()) {
-      throw new Error('Please enter an analysis question.');
-    }
-
-    const response = await request('/api/analyze', {
-      csv_text: text,
-      question: question,
-      planner: 'rules',
-      prepare: true,
-      session_token: currentSessionToken
-    });
-
-    if (response.status === 'ok' && response.answer) {
-      document.getElementById('answer-content').textContent = response.answer;
-      resultPanel.style.display = 'block';
-
-      // Render bar chart if we have grouped data
-      if (response.plan?.operation === 'aggregate' && response.plan.group_by && response.evidence?.records) {
-        const group = response.plan.group_by[0];
-        const metric = response.plan.metric_column + '__' + response.plan.aggregation;
-        const chartTitle = `${response.plan.aggregation} of ${response.plan.metric_column} by ${group}`;
-
-        let chartHtml = '<div style="display:flex;flex-direction:column;height:100%;gap:8px">';
-        const maxCount = 12;
-        const records = response.evidence.records.slice(0, maxCount);
-
-        if (records.length > 0) {
-          const values = records.map(r => {
-            let val = r[metric] || r[response.plan.metric_column];
-            const agg = response.plan.aggregation || 'sum';
-            if (typeof val === 'number') {
-              if (agg === 'sum' || agg === 'mean' || agg === 'total') return {label: String(r[group] || r[response.plan.metric_column]), value: val};
-            }
-            return null;
-          }).filter(v => v !== null);
-
-          if (values.length > 0) {
-            const maxVal = Math.max(...values.map(v => Math.abs(v.value)));
-            chartHtml += values.map(v => `
-              <div style="display:flex;align-items:center;gap:8px">
-                <div style="flex:0 0 80px;font-size:11px;color:var(--muted)">${v.label}</div>
-                <div style="flex:1;background:var(--border);border-radius:4px;height:8px;overflow:hidden">
-                  <div style="width:${(Math.abs(v.value)/maxVal)*100}%;background:var(--accent);height:100%"></div>
-                </div>
-                <div style="width:60px;text-align:right;font-size:11px">${Number(v.value.toPrecision(4)).toLocaleString()}</div>
-              </div>
-            `).join('');
-          }
-        }
-        chartHtml += '</div>';
-
-        document.getElementById('chart-container').innerHTML = chartHtml;
-        document.getElementById('chart-title').textContent = chartTitle;
-        chartArea.style.display = 'block';
-      }
-    } else if (response.status === 'needs_clarification') {
-      document.getElementById('answer-content').textContent = 'Clarification needed: ' + (response.clarification || 'Please be more specific.');
-      resultPanel.style.display = 'block';
-    } else {
-      document.getElementById('answer-content').textContent = 'Analysis failed: ' + (response.clarification || response.answer || 'Unknown error');
-      resultPanel.style.display = 'block';
-    }
-  } catch (e) {
-    document.getElementById('answer-content').textContent = 'Error: ' + e.message;
-    resultPanel.style.display = 'block';
-  } finally {
-    btn.disabled = false;
-    btn.textContent = 'Run Analysis';
-  }
-}
-
-// Initialize
-document.getElementById('csv').addEventListener('input', parseAndCount);
-parseAndCount();
-
-// Check API health
-fetch('/api/health')
-  .then(r => r.json())
-  .then(d => {
-    document.getElementById('status-text').textContent = 'API online - ' + d.status;
-  })
-  .catch(() => {
-    document.getElementById('status-text').textContent = 'API unavailable';
-  });
+const SAMPLE_DATA="month,product,selling_price_per_kg,quantity_sold_kg,region\n2026-01,Rice,48,120,East\n2026-02,Rice,52,135,West";
+let lastPreparation=null,currentSessionToken=null,previewApproval=false,currentUpload=null;
+const el=id=>document.getElementById(id);
+function errorMessage(data,status){return data?.clarification||data?.answer||data?.detail||("Request failed ("+status+").");}
+function parseCSV(text){const rows=[];let row=[],cell='',quoted=false;for(let i=0;i<text.length;i++){const ch=text[i];if(ch==='"')quoted=!quoted;else if(ch===','&&!quoted){row.push(cell);cell='';}else if((ch==='\n'||ch==='\r')&&!quoted){if(ch==='\r'&&text[i+1]==='\n')i++;row.push(cell);if(row.some(v=>v.trim()))rows.push(row);row=[];cell='';}else cell+=ch;}if(cell.length||row.length){row.push(cell);if(row.some(v=>v.trim()))rows.push(row);}return {rows,error:quoted?'Unclosed quoted field':null};}
+function invalidateApproval(){previewApproval=false;lastPreparation=null;currentSessionToken=null;el('approve-preparation').disabled=true;el('analyze-btn').disabled=true;el('approval-status').textContent='Dataset changed. Run the server-side preview again.';}
+function parseAndCount(){const t=el('dataset').value;if(!t.trim()){el('row-count').textContent='0';el('column-count').textContent='0';el('dataset-state').textContent='Empty';invalidateApproval();return;}const p=parseCSV(t);el('row-count').textContent=Math.max(0,p.rows.length-1).toLocaleString();el('column-count').textContent=p.rows[0]?.length||'—';el('dataset-state').textContent=p.error||'Loaded';}
+async function request(url,body){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const d=await r.json();if(!r.ok)throw new Error(errorMessage(d,r.status));return d;}
+async function requestUpload(url,fd){const r=await fetch(url,{method:'POST',body:fd});const d=await r.json();if(!r.ok)throw new Error(errorMessage(d,r.status));return d;}
+function setTextList(node,items){node.replaceChildren();(items||[]).forEach(item=>{const val=document.createElement('div');val.className='quality-item';val.textContent=String(item?.message??item);node.append(val);});}
+function showPreview(d){const p=d.preview||{},s=p.source||{},v=p.source_validation||{},o=p.preview_output||{};lastPreparation=d;currentSessionToken=d.session_token||null;previewApproval=false;el('quality-report').style.display='block';setTextList(el('source-validation'),['Source: '+(s.name||'dataset'),'Rows: '+(s.rows??'—'),'Columns: '+(s.columns??'—'),'Validation: '+(v.valid===false?'Issues found':'Checked'),...(v.errors||[]),...(v.warnings||[])]);setTextList(el('proposed-cleaning'),['Output rows: '+(o.rows??'—'),'Output columns: '+((o.columns||[]).join(', ')||'—'),'Ready: '+(d.ready===true?'Yes':'No')]);el('approve-preparation').disabled=d.ready!==true;el('approval-status').textContent=d.ready?'Review proposed changes, then approve preparation.':'Preparation is not ready.';}
+async function previewDataset(){const b=el('validate-prepare');b.disabled=true;try{let d;if(currentUpload){const f=new FormData();f.append('file',currentUpload);d=await requestUpload('/api/preview-upload',f);}else d=await request('/api/preview',{csv_text:el('dataset').value});if(d.status==='invalid_dataset'||d.ready===false)throw new Error(errorMessage(d,400));showPreview(d);}catch(e){el('approval-status').textContent=e.message;el('quality-report').style.display='block';}finally{b.disabled=false;}}
+function approvePreparation(){if(!lastPreparation||lastPreparation.ready!==true)return;previewApproval=true;el('analyze-btn').disabled=false;el('approve-preparation').disabled=true;el('approval-status').textContent='Preparation approved.';}
+function loadSampleData(){el('dataset').value=SAMPLE_DATA;currentUpload=null;parseAndCount();}
+function renderTable(records){const host=el('chart-container');host.replaceChildren();if(!records?.length)return;const table=document.createElement('table'),keys=Object.keys(records[0]),head=document.createElement('tr');keys.forEach(k=>{const th=document.createElement('th');th.textContent=k;head.append(th);});table.append(head);records.slice(0,100).forEach(record=>{const tr=document.createElement('tr'),values=keys.map(k=>record[k]);values.forEach((_,i)=>{const td=document.createElement('td');td.textContent=values[i]??'';tr.append(td);});table.append(tr);});host.append(table);}
+async function analyzeDataset(){if(!previewApproval||!lastPreparation||lastPreparation.ready!==true){el('approval-status').textContent='Preview and approve preparation before analysis.';return;}const q=el('question').value.trim();if(!q)return;const b=el('analyze-btn');b.disabled=true;try{let d;if(currentUpload){const f=new FormData();f.append('file',currentUpload);f.append('question',q);f.append('planner','rules');f.append('prepare','true');if(currentSessionToken)f.append('session_token',currentSessionToken);d=await requestUpload('/api/analyze-upload',f);}else d=await request('/api/analyze',{csv_text:el('dataset').value,question:q,planner:'rules',prepare:true,session_token:currentSessionToken});el('result-panel').style.display='block';el('answer-content').textContent=d.answer||d.clarification||'';el('evidence').style.display='block';el('evidence-content').textContent=JSON.stringify(d.evidence||{},null,2);if(d.evidence?.records){el('chart-area').style.display='block';renderTable(d.evidence.records);}}catch(e){el('result-panel').style.display='block';el('answer-content').textContent=e.message;}finally{b.disabled=false;}}
+async function diagnoseDataset(){try{let d;if(currentUpload){const f=new FormData();f.append('file',currentUpload);d=await requestUpload('/api/diagnose-pricing-upload',f);}else d=await request('/api/diagnose-pricing',{csv_text:el('dataset').value});el('diagnostics').style.display='block';el('diagnostics-content').textContent=JSON.stringify(d,null,2);}catch(e){el('diagnostics').style.display='block';el('diagnostics-content').textContent=e.message;}}
+el('dataset').addEventListener('input',()=>{currentUpload=null;parseAndCount();});
+el('file-input').addEventListener('change',e=>{currentUpload=e.target.files?.[0]||null;if(currentUpload){el('dataset-state').textContent=currentUpload.name;invalidateApproval();}});
+el('upload-area').addEventListener('dragover',e=>e.preventDefault());
+el('upload-area').addEventListener('drop',e=>{e.preventDefault();currentUpload=e.dataTransfer.files?.[0]||null;if(currentUpload){el('file-input').files=e.dataTransfer.files;el('dataset-state').textContent=currentUpload.name;invalidateApproval();}});
+fetch('/api/health').then(r=>r.json()).then(d=>{el('status-text').textContent=d.status==='ok'?'API Connected':'API Unavailable';}).catch(()=>{el('status-text').textContent='API Unavailable';});
 </script>
 </body>
 </html>
