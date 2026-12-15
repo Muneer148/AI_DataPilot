@@ -35,4 +35,8 @@ def test_home_page_requires_preview_and_approval_before_analysis():
     html = index()
     assert "if(!previewApproval||!lastPreparation||lastPreparation.ready!==true)" in html
     assert "prepare:true" in html
+    assert "invalidateApproval();parseAndCount();" in html
+    assert "function loadSampleData()" in html
+    assert "currentUpload=e.dataTransfer.files?.[0]||null;invalidateApproval();" in html
+    assert "p.y!==null&&p.y!==undefined" in html
     assert "dataset changed. run the server-side preview again." in html.lower()
