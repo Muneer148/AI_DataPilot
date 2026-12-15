@@ -176,7 +176,7 @@ textarea{min-height:80px}
       <input type="file" id="file-input" accept=".csv,.xlsx,.xls,.json,text/csv,application/json,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel" style="display:none">
     </div>
     <div class="textarea-wrapper">
-      <label for="csv">CSV content or paste data</label>
+      <label for="dataset">CSV content or paste data</label>
       <textarea id="dataset" spellcheck="false" placeholder="month,product,sales_units
 2026-01,Rice,100
 2026-02,Rice,120"></textarea>
@@ -242,7 +242,7 @@ function invalidateApproval(){previewApproval=false;lastPreparation=null;current
 function parseAndCount(){const t=el('dataset').value;if(!t.trim()){el('row-count').textContent='0';el('column-count').textContent='0';el('dataset-state').textContent='Empty';invalidateApproval();return;}const p=parseCSV(t);el('row-count').textContent=Math.max(0,p.rows.length-1).toLocaleString();el('column-count').textContent=p.rows[0]?.length||'—';el('dataset-state').textContent=p.error||'Loaded';}
 async function request(url,body){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const d=await r.json();if(!r.ok)throw new Error(errorMessage(d,r.status));return d;}
 async function requestUpload(url,fd){const r=await fetch(url,{method:'POST',body:fd});const d=await r.json();if(!r.ok)throw new Error(errorMessage(d,r.status));return d;}
-function setTextList(node,items){node.replaceChildren();(items||[]).forEach(item=>{const val=document.createElement('div');val.className='quality-item';val.textContent=String(item?.message??item);node.append(val);});}
+function setTextList(node,items){node.replaceChildren();(items||[]).forEach(item=>{const val=document.createElement('div');val.className='quality-item';const value=item?.message??item;val.textContent=String(value);node.append(val);});}
 function showPreview(d){const p=d.preview||{},s=p.source||{},v=p.source_validation||{},o=p.preview_output||{};lastPreparation=d;currentSessionToken=d.session_token||null;previewApproval=false;el('quality-report').style.display='block';setTextList(el('source-validation'),['Source: '+(s.name||'dataset'),'Rows: '+(s.rows??'—'),'Columns: '+(s.columns??'—'),'Validation: '+(v.valid===false?'Issues found':'Checked'),...(v.errors||[]),...(v.warnings||[])]);setTextList(el('proposed-cleaning'),['Output rows: '+(o.rows??'—'),'Output columns: '+((o.columns||[]).join(', ')||'—'),'Ready: '+(d.ready===true?'Yes':'No')]);el('approve-preparation').disabled=d.ready!==true;el('approval-status').textContent=d.ready?'Review proposed changes, then approve preparation.':'Preparation is not ready.';}
 async function previewDataset(){const b=el('validate-prepare');b.disabled=true;try{let d;if(currentUpload){const f=new FormData();f.append('file',currentUpload);d=await requestUpload('/api/preview-upload',f);}else d=await request('/api/preview',{csv_text:el('dataset').value});if(d.status==='invalid_dataset'||d.ready===false)throw new Error(errorMessage(d,400));showPreview(d);}catch(e){el('approval-status').textContent=e.message;el('quality-report').style.display='block';}finally{b.disabled=false;}}
 function approvePreparation(){if(!lastPreparation||lastPreparation.ready!==true)return;previewApproval=true;el('analyze-btn').disabled=false;el('approve-preparation').disabled=true;el('approval-status').textContent='Preparation approved.';}
