@@ -10,6 +10,8 @@ def test_home_page_serves_the_analyst_workspace_and_real_api_routes():
         'id="evidence"',
         'id="diagnostics"',
         "function parseCSV(text)",
+        "if(text[i+1]==='\\\"')",
+        "Quote inside an unquoted field",
         "function errorMessage(data,status)",
         'id="validate-prepare"',
         'id="approve-preparation"',
@@ -39,4 +41,6 @@ def test_home_page_requires_preview_and_approval_before_analysis():
     assert "function loadSampleData()" in html
     assert "currentUpload=e.dataTransfer.files?.[0]||null;invalidateApproval();" in html
     assert "p.y!==null&&p.y!==undefined" in html
+    assert "bar.style.left=(value<0?50-width:50)+'%'" in html
+    assert ".chart-track::after" in html
     assert "dataset changed. run the server-side preview again." in html.lower()
