@@ -245,7 +245,7 @@ def test_preview_api_returns_session_token():
 
 def test_analyze_api_with_session_token_reuses_prepared():
     client = TestClient(app)
-    csv_text = "a,b\\n1,2\\n3,4"
+    csv_text = "a,b\n1,2\n3,4"
     preview_resp = client.post("/api/preview", json={"csv_text": csv_text})
     token = preview_resp.json()["session_token"]
     approval = client.post("/api/approve", json={"csv_text": csv_text, "session_token": token})
@@ -257,7 +257,7 @@ def test_analyze_api_with_session_token_reuses_prepared():
 
 def test_prepared_analysis_api_rejects_missing_approval_token():
     client = TestClient(app)
-    csv_text = "a,b\\n1,2\\n3,4"
+    csv_text = "a,b\n1,2\n3,4"
     response = client.post("/api/analyze", json={"csv_text": csv_text, "question": "What is the average of a?", "planner": "rules", "prepare": True})
     assert response.status_code == 200
     assert response.json()["status"] == "invalid_dataset"
@@ -278,7 +278,7 @@ def test_preview_upload_api_returns_session_token():
 
 def test_upload_analyze_api_with_session_token():
     client = TestClient(app)
-    payload = b"a,b\\n10,20\\n30,40\\n"
+    payload = b"a,b\n10,20\n30,40\n"
     preview_resp = client.post("/api/preview-upload", files={"file": ("data.csv", BytesIO(payload))})
     token = preview_resp.json()["session_token"]
     approval = client.post("/api/approve-upload", files={"file": ("data.csv", BytesIO(payload))}, data={"session_token": token})
@@ -312,16 +312,16 @@ def test_mismatched_session_token_does_not_reuse():
 
 def test_approval_rejects_a_different_dataset_fingerprint():
     client = TestClient(app)
-    preview_resp = client.post("/api/preview", json={"csv_text": "a,b\\n1,2\\n3,4"})
+    preview_resp = client.post("/api/preview", json={"csv_text": "a,b\n1,2\n3,4"})
     token = preview_resp.json()["session_token"]
-    response = client.post("/api/approve", json={"csv_text": "a,b\\n9,9\\n8,8", "session_token": token})
+    response = client.post("/api/approve", json={"csv_text": "a,b\n9,9\n8,8", "session_token": token})
     assert response.status_code == 409
     assert "different dataset" in response.json()["detail"].lower()
 
 
 def test_prepared_analysis_rejects_unapproved_preview_token():
     client = TestClient(app)
-    csv_text = "a,b\\n1,2\\n3,4"
+    csv_text = "a,b\n1,2\n3,4"
     preview_resp = client.post("/api/preview", json={"csv_text": csv_text})
     token = preview_resp.json()["session_token"]
     response = client.post("/api/analyze", json={"csv_text": csv_text, "question": "What is the average of a?", "prepare": True, "session_token": token})
