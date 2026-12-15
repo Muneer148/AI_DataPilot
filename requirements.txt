@@ -13,3 +13,4 @@ pytest
 openpyxl
 xlrd
 python-multipart
+httpx2
